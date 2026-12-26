@@ -1,25 +1,21 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { auditPublicPaths } from './audit-public-paths.mjs';
+import { auditPublicPaths, hasPersonalPath, publicTextPaths } from './audit-public-paths.mjs';
 
 const repoRoot = process.cwd();
 const skillsRoot = path.join(repoRoot, 'skills');
-const manifestPath = path.join(skillsRoot, 'provenance.json');
+const manifestPath = 'skills/provenance.json';
 const allowedOrigins = new Set(['original', 'modified', 'unknown']);
 const legacyBucketPath = ['skills', 'aiwiki-generated'].join('/');
 const expectedOwnedSourceRoot = '04_skills/agent-skills/skills/';
 const blockedPathPatterns = [
   /S:[\\/]+OneDrive[\\/]+Obsidan/i,
   /B:[\\/]+Dev/i,
-  /B:\/Dev/i,
   /B:[\\/]+Search/i,
-  /B:\/Search/i,
   /B:[\\/]+Temp[\\/]+@Browser/i,
-  /B:\/Temp\/@Browser/i,
   /B:[\\/]+AI-Wiki/i,
-  /B:\/AI-Wiki/i,
   /C:[\\/]+Users[\\/]+/i,
   new RegExp(['SPICE', 'PC', '2023'].join('-'), 'i')
 ];
@@ -32,18 +28,13 @@ function toRepoPath(filePath) {
   return path.relative(repoRoot, filePath).replaceAll(path.sep, '/');
 }
 
-function walkFiles(root) {
-  const files = [];
-  for (const entry of readdirSync(root)) {
-    const fullPath = path.join(root, entry);
-    const stats = statSync(fullPath);
-    if (stats.isDirectory()) {
-      files.push(...walkFiles(fullPath));
-    } else {
-      files.push(fullPath);
-    }
+function walkFiles(root, files) {
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const file = path.join(root, entry.name);
+    if (entry.isDirectory()) walkFiles(file, files);
+    else if (entry.isFile()) files.set(toRepoPath(file), file);
+    else fail(`${toRepoPath(file)}: expected a regular file or directory`);
   }
-  return files;
 }
 
 function parseFrontmatter(text, repoPath) {
@@ -93,13 +84,17 @@ function validateNoBlockedRoots(repoPath, text) {
 
 const errors = [];
 
-if (!existsSync(manifestPath)) {
-  fail('skills/provenance.json is missing');
+// Only paths discovered on disk can be read. Manifest entries are untrusted input.
+const files = new Map();
+if (lstatSync(skillsRoot, { throwIfNoEntry: false })?.isDirectory()) walkFiles(skillsRoot, files);
+const manifestBytes = files.has(manifestPath) ? readFileSync(files.get(manifestPath)) : null;
+if (!manifestBytes) fail('skills/provenance.json is missing');
+let manifest = {};
+try {
+  manifest = JSON.parse(manifestBytes?.toString('utf8') ?? '{}') ?? {};
+} catch {
+  fail('skills/provenance.json: invalid JSON');
 }
-
-const manifest = existsSync(manifestPath)
-  ? JSON.parse(readFileSync(manifestPath, 'utf8'))
-  : { skills: [] };
 
 if (manifest.schema_version !== '1.2.0') {
   fail('skills/provenance.json: expected schema_version 1.2.0');
@@ -110,8 +105,8 @@ if (!Array.isArray(manifest.skills)) {
 }
 
 const manifestByPath = new Map();
-for (const skill of manifest.skills ?? []) {
-  if (!skill.path) {
+for (const skill of Array.isArray(manifest.skills) ? manifest.skills : []) {
+  if (typeof skill?.path !== 'string' || !skill.path) {
     fail('skills/provenance.json: skill entry missing path');
     continue;
   }
@@ -137,35 +132,23 @@ for (const skill of manifest.skills ?? []) {
   }
 }
 
-const allFiles = existsSync(skillsRoot) ? walkFiles(skillsRoot) : [];
-const skillFiles = allFiles
-  .map(toRepoPath)
-  .filter((repoPath) => repoPath.endsWith('/SKILL.md') || repoPath.endsWith('.SKILL.md'));
-const ingestedSkillFiles = [...manifestByPath.keys()].sort();
+const skillFiles = new Set([...files.keys()].filter((name) =>
+  name.endsWith('/SKILL.md') || name.endsWith('.SKILL.md')));
+const ingestedSkillFiles = [...manifestByPath.keys()];
 
 for (const skillPath of skillFiles) {
   if (!manifestByPath.has(skillPath)) fail(`${skillPath}: skill document missing from provenance manifest`);
 }
 
-
 if (ingestedSkillFiles.length < 50) {
   fail(`expected at least 50 AI Wiki-ingested skill files, found ${ingestedSkillFiles.length}`);
 }
 
-if (!manifest.skills?.some((skill) => skill.origin === 'modified')) {
+if (![...manifestByPath.values()].some((skill) => skill.origin === 'modified')) {
   fail('expected at least one modified skill in the provenance index');
 }
 
-for (const repoPath of ingestedSkillFiles) {
-  const skill = manifestByPath.get(repoPath);
-  if (!skill) {
-    fail(`${repoPath}: missing from skills/provenance.json`);
-    continue;
-  }
-
-  const text = readFileSync(path.join(repoRoot, ...repoPath.split('/')), 'utf8');
-  validateNoBlockedRoots(repoPath, text);
-
+function validateSkill(repoPath, text, skill) {
   const fields = parseFrontmatter(text, repoPath);
   if (!fields.get('name') && !fields.get('title')) {
     fail(`${repoPath}: frontmatter must include name or title`);
@@ -187,35 +170,36 @@ for (const repoPath of ingestedSkillFiles) {
   }
 }
 
-for (const skillPath of manifestByPath.keys()) {
+for (const skillPath of ingestedSkillFiles) {
   if (!skillPath.startsWith('skills/')) {
     fail(`${skillPath}: provenance manifest entries must live under skills/`);
   }
   if (skillPath.startsWith(`${legacyBucketPath}/`)) {
     fail(`${skillPath}: ingested skills should live directly under skills/, not ${legacyBucketPath}/`);
   }
-  if (!skillFiles.includes(skillPath)) {
+  if (!skillFiles.has(skillPath)) {
     fail(`${skillPath}: listed in manifest but SKILL.md was not found`);
   }
 }
 
+const sources = new Map();
 if (!Array.isArray(manifest.source_files)) {
   fail('skills/provenance.json: expected source_files array');
 } else {
-  const sourceFilePaths = new Set();
   for (const sourceFile of manifest.source_files) {
-    if (!sourceFile.path) {
+    if (typeof sourceFile?.path !== 'string' || !sourceFile.path) {
       fail('skills/provenance.json: source file entry missing path');
       continue;
     }
-    sourceFilePaths.add(sourceFile.path);
+    if (sources.has(sourceFile.path)) fail(`${sourceFile.path}: duplicate source_files path`);
+    sources.set(sourceFile.path, sourceFile);
     if (!sourceFile.path.startsWith('skills/')) {
       fail(`${sourceFile.path}: source file manifest entries must live under skills/`);
     }
     if (sourceFile.path.startsWith(`${legacyBucketPath}/`)) {
       fail(`${sourceFile.path}: source files should live directly under skills/, not ${legacyBucketPath}/`);
     }
-    if (!sourceFile.source_path?.startsWith(expectedOwnedSourceRoot)) {
+    if (typeof sourceFile.source_path !== 'string' || !sourceFile.source_path.startsWith(expectedOwnedSourceRoot)) {
       fail(`${sourceFile.path}: source file missing repo-backed AI Wiki source path`);
     }
     if (!sourceFile.kind) {
@@ -227,17 +211,14 @@ if (!Array.isArray(manifest.source_files)) {
     if (!sourceFile.sha256) {
       fail(`${sourceFile.path}: source file missing sha256`);
     }
-    const sourceFilePath = path.join(repoRoot, ...sourceFile.path.split('/'));
-    if (!existsSync(sourceFilePath)) {
+    if (!files.has(sourceFile.path)) {
       fail(`${sourceFile.path}: listed in source_files but file was not found`);
-    } else {
-      const actualHash = createHash('sha256').update(readFileSync(sourceFilePath)).digest('hex');
-      if (actualHash !== sourceFile.sha256) {
-        fail(`${sourceFile.path}: sha256 does not match source_files manifest`);
-      }
     }
   }
 
+  for (const name of skillFiles) {
+    if (!sources.has(name)) fail(`${name}: missing from source_files`);
+  }
   if (manifest.source_file_count !== manifest.source_files.length) {
     fail('skills/provenance.json: source_file_count does not match source_files length');
   }
@@ -246,16 +227,26 @@ if (!Array.isArray(manifest.source_files)) {
   }
 }
 
-for (const filePath of allFiles) {
-  const repoPath = toRepoPath(filePath);
-  if (!/\.(png|zip|tar|gz|7z)$/i.test(repoPath)) {
-    const text = readFileSync(filePath, 'utf8');
-    validateNoBlockedRoots(repoPath, text);
+// Hash, inspect frontmatter and check paths against the same bytes.
+const publicPaths = publicTextPaths(repoRoot);
+for (const [name, file] of files) {
+  const source = sources.get(name);
+  const isText = !/\.(png|zip|tar|gz|7z)$/i.test(name);
+  if (!source && !isText) continue;
+  const bytes = name === manifestPath ? manifestBytes : readFileSync(file);
+  if (source && createHash('sha256').update(bytes).digest('hex') !== source.sha256) {
+    fail(`${name}: sha256 does not match source_files manifest`);
   }
+  if (!isText) continue;
+  const text = bytes.toString('utf8');
+  validateNoBlockedRoots(name, text);
+  if (manifestByPath.has(name)) validateSkill(name, text, manifestByPath.get(name));
+  if (publicPaths.has(name) && hasPersonalPath(text)) fail(`${name}: contains a personal absolute path`);
 }
 
-for (const repoPath of auditPublicPaths(repoRoot)) {
-  fail(`${repoPath}: contains a personal absolute path outside the skill-only scan`);
+const otherPaths = [...publicPaths].filter((name) => !name.startsWith('skills/'));
+for (const name of auditPublicPaths(repoRoot, otherPaths)) {
+  fail(`${name}: contains a personal absolute path outside the skill-only scan`);
 }
 
 if (errors.length > 0) {

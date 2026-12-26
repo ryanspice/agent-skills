@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,15 +11,20 @@ export function hasPersonalPath(text) {
     /(?:^|[^\w])\/(?:home|Users)\/(?!<)[a-z0-9._-]+(?:\/|(?=[\s"'`]|$))/im.test(text);
 }
 
-export function auditPublicPaths(root) {
+export function publicTextPaths(root) {
   const output = execFileSync('git', ['-C', root, 'ls-files', '--cached', '--others', '--exclude-standard', '-z'], { encoding: 'utf8' });
-  const names = [...new Set(output.split('\0').filter(Boolean))];
   const textFile = /\.(?:md|json|jsonc|ya?ml|mjs|cjs|js|ts|ps1|psm1|psd1|txt|toml|sh)$/i;
-  return names.filter((name) => {
-    if (!textFile.test(name)) return false;
+  return new Set(output.split('\0').filter((name) => textFile.test(name)));
+}
+
+export function auditPublicPaths(root, names = publicTextPaths(root)) {
+  const findings = [];
+  for (const name of names) {
     const file = path.join(root, name);
-    return existsSync(file) && hasPersonalPath(readFileSync(file, 'utf8'));
-  });
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (stat?.isFile() && hasPersonalPath(readFileSync(file, 'utf8'))) findings.push(name);
+  }
+  return findings;
 }
 
 const current = fileURLToPath(import.meta.url);
